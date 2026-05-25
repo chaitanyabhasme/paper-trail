@@ -1,3 +1,42 @@
 ### VS Code
 .vscode/*
 .DS_Store
+
+### Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+### Tools
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+### Project-specific
+# Local env file with secrets — never commit this
+.env
+
+# BM25 index built at ingest time — regenerated, not stored in git
+bm25_index/
+
+# Eval reports are build artefacts, not source
+eval-report.json
+
+# Keep golden_eval.json (it is source data, not a build artefact)
+data/*.json
+!data/golden_eval.json
+
+### Terraform
+infra/.terraform/
+infra/.terraform.lock.hcl
+infra/*.tfstate
+infra/*.tfstate.backup
+prompts/scaffold.md
