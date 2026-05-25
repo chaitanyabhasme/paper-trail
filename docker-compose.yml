@@ -1,0 +1,297 @@
+# docker-compose.yml — paper-trail local development stack
+#
+# Starts all services required to run the full pipeline locally:
+#   - ChromaDB  (vector store for chunk embeddings)
+#   - Ollama    (local embedding model server, pulls nomic-embed-text on startup)
+#   - Langfuse v3 (6 services: web, worker, postgres, clickhouse, redis, minio)
+#
+# Usage:
+#   docker compose up -d          # start all services in the background
+#   docker compose logs -f        # stream logs
+#   docker compose down -v        # stop and delete all data volumes
+#
+# First run pulls ~3 GB of images and the nomic-embed-text model (~270 MB).
+# Allow 3–5 minutes. Subsequent starts are fast.
+#
+# Langfuse UI: http://localhost:3000
+#   Email:    admin@local.dev
+#   Password: admin
+#
+# ⚠️  ALL CREDENTIALS BELOW ARE FOR LOCAL DEVELOPMENT ONLY.
+#      Never use these values in a production environment.
+
+# ---------------------------------------------------------------------------
+# YAML extension: shared Langfuse environment variables
+# Both langfuse-web and langfuse-worker need the same database connections.
+# Using an anchor avoids repeating 20+ env vars across two service blocks.
+# ---------------------------------------------------------------------------
+x-langfuse-env: &langfuse-env
+  # PostgreSQL — stores traces, observations, and user data
+  DATABASE_URL: postgresql://langfuse:langfuse@postgres:5432/langfuse
+
+  # Redis — Langfuse uses this as a job queue and cache
+  REDIS_CONNECTION_STRING: redis://redis:6379
+
+  # ClickHouse — OLAP database for analytics queries (latency, cost, usage).
+  # Two URLs: HTTP interface (queries) and native protocol (schema migrations).
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_USER: clickhouse
+  CLICKHOUSE_PASSWORD: clickhouse
+
+  # MinIO (S3-compatible) — stores trace event blobs, media uploads, exports.
+  # FORCE_PATH_STYLE is required for MinIO: it uses http://host/bucket/key
+  # rather than the AWS-style http://bucket.host/key virtual-hosted path.
+  LANGFUSE_S3_EVENT_UPLOAD_ENABLED: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: minio
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: miniosecret
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: us-east-1
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+
+  LANGFUSE_S3_MEDIA_UPLOAD_ENABLED: "true"
+  LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: minio
+  LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: miniosecret
+  LANGFUSE_S3_MEDIA_UPLOAD_REGION: us-east-1
+  LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+
+  LANGFUSE_S3_BATCH_EXPORT_ENABLED: "true"
+  LANGFUSE_S3_BATCH_EXPORT_BUCKET: langfuse
+  LANGFUSE_S3_BATCH_EXPORT_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID: minio
+  LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY: miniosecret
+  LANGFUSE_S3_BATCH_EXPORT_REGION: us-east-1
+  LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE: "true"
+
+  # Auth — NEXTAUTH_SECRET and SALT must be set; values don't matter for local dev
+  NEXTAUTH_URL: http://localhost:3000
+  NEXTAUTH_SECRET: local-dev-nextauth-secret-not-for-production
+  SALT: local-dev-salt-not-for-production
+
+  # ENCRYPTION_KEY must be exactly 64 hex characters (32 bytes).
+  # This value is intentionally all-zeros for local dev — safe here because
+  # no real data is encrypted and the key never leaves your machine.
+  ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000000"
+
+# =============================================================================
+# Services
+# =============================================================================
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # ChromaDB — vector store
+  # ---------------------------------------------------------------------------
+  # ChromaDB persists chunk embeddings. The papertrail CLI connects to it via
+  # chromadb.HttpClient(host="localhost", port=8000) when running on the host,
+  # or via host="chromadb" when running inside a future app container.
+  chromadb:
+    image: chromadb/chroma:1.5.9
+    ports:
+      - "8000:8000"
+    volumes:
+      - chroma_data:/chroma/chroma
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/heartbeat"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ---------------------------------------------------------------------------
+  # Ollama — local embedding model server
+  # ---------------------------------------------------------------------------
+  # Ollama serves open-source models via a local REST API. We use it to run
+  # nomic-embed-text, a high-quality embedding model that avoids OpenAI API
+  # costs for the embedding step (~5,000 calls for a 500-paper corpus).
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  # ---------------------------------------------------------------------------
+  # ollama-pull — one-shot init container
+  # ---------------------------------------------------------------------------
+  # Pulls the nomic-embed-text model into the shared ollama_data volume on
+  # first run. Sets restart: no so it only runs once and then exits cleanly.
+  # depends_on with service_healthy ensures Ollama is fully up before pulling.
+  ollama-pull:
+    image: ollama/ollama:latest
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["ollama", "pull", "nomic-embed-text"]
+    volumes:
+      - ollama_data:/root/.ollama
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Langfuse v3 dependencies
+  # ---------------------------------------------------------------------------
+  # Langfuse v3 replaced the single-process v2 with a microservice architecture
+  # for scale. This adds operational weight locally (6 services vs 1) but means
+  # the local compose mirrors how Langfuse is deployed on AWS — same containers,
+  # just on ECS instead of your laptop.
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: langfuse
+      POSTGRES_USER: langfuse
+      POSTGRES_PASSWORD: langfuse
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U langfuse"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: clickhouse
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - clickhouse_logs:/var/log/clickhouse-server
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "clickhouse-client --user clickhouse --password clickhouse --query 'SELECT 1'"
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  minio:
+    image: minio/minio:latest
+    # --console-address exposes the MinIO web UI on port 9001
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: miniosecret
+    volumes:
+      - minio_data:/data
+    ports:
+      - "9090:9000"   # S3 API — langfuse connects to this internally as minio:9000
+      - "9091:9001"   # MinIO web UI (optional, for debugging)
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  # ---------------------------------------------------------------------------
+  # minio-init — creates the 'langfuse' bucket on first run
+  # ---------------------------------------------------------------------------
+  # MinIO doesn't auto-create buckets via env vars. This one-shot container
+  # uses the MinIO Client (mc) to create the bucket. mc is MinIO's official
+  # CLI tool, analogous to the AWS CLI for S3.
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+        mc alias set local http://minio:9000 minio miniosecret &&
+        mc mb --ignore-existing local/langfuse &&
+        echo 'langfuse bucket ready'
+      "
+    restart: "no"
+
+  # ---------------------------------------------------------------------------
+  # Langfuse v3 — web (UI + ingestion API)
+  # ---------------------------------------------------------------------------
+  # LANGFUSE_INIT_* variables seed a default org, project, and admin user on
+  # first startup so you don't need to click through the UI setup wizard.
+  # The pre-configured API keys match the defaults in .env.example.
+  langfuse-web:
+    image: langfuse/langfuse:3
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    ports:
+      - "3000:3000"
+    environment:
+      <<: *langfuse-env
+      # Headless initialization — creates these resources on first startup if
+      # they don't exist. Lets users skip the UI setup wizard.
+      LANGFUSE_INIT_ORG_ID: local-org
+      LANGFUSE_INIT_ORG_NAME: "Local Dev"
+      LANGFUSE_INIT_PROJECT_ID: local-project
+      LANGFUSE_INIT_PROJECT_NAME: paper-trail
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: pk-lf-local-dev-public-key
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: sk-lf-local-dev-secret-key
+      LANGFUSE_INIT_USER_EMAIL: admin@local.dev
+      LANGFUSE_INIT_USER_NAME: Admin
+      LANGFUSE_INIT_USER_PASSWORD: admin
+
+  # ---------------------------------------------------------------------------
+  # Langfuse v3 — worker (background job processor)
+  # ---------------------------------------------------------------------------
+  # Handles async ingestion, eval scoring, and batch export jobs queued by
+  # langfuse-web. Shares the same database connections.
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3
+    depends_on:
+      langfuse-web:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      <<: *langfuse-env
+
+# =============================================================================
+# Named volumes — data persists across `docker compose restart`
+# Use `docker compose down -v` to wipe all data and start fresh.
+# =============================================================================
+volumes:
+  chroma_data:
+  ollama_data:
+  postgres_data:
+  redis_data:
+  clickhouse_data:
+  clickhouse_logs:
+  minio_data:
