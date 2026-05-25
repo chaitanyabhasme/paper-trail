@@ -1,0 +1,83 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "papertrail"
+version = "0.1.0"
+description = "Production-grade RAG system for AI research papers"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+
+dependencies = [
+    # LLM inference — OpenAI GPT-4o for generation and eval judging
+    "openai>=2.38.0",
+    # Vector store client — connects to ChromaDB running in Docker Compose
+    "chromadb>=1.5.9",
+    # Cross-encoder reranking (sentence-transformers also includes bi-encoders
+    # but we use it specifically for the CrossEncoder class in retrieve.py)
+    "sentence-transformers>=5.3.0",
+    # RAG evaluation framework — measures faithfulness and answer relevancy
+    # using an LLM judge; designed specifically for RAG pipelines
+    "ragas>=0.4.3",
+    # CLI framework — builds commands from type annotations, auto-generates --help
+    "typer>=0.25.1",
+    # BM25 keyword search — chosen over rank-bm25 (unmaintained); uses NumPy
+    # sparse matrices for speed and supports index persistence out of the box
+    "bm25s",
+    # Tokenizer matching GPT-4o's cl100k_base encoding — used for chunk sizing
+    # so token counts are accurate for cost tracking
+    "tiktoken",
+    # ArXiv API client — cleaner than raw HTTP calls to the ArXiv Atom feed
+    "arxiv",
+    # Loads Settings from environment variables and .env files
+    "pydantic-settings",
+    # YAML parsing — used by load_prompt() to read versioned prompt files
+    "PyYAML",
+    # LLM observability — traces every step of the pipeline (retrieval,
+    # reranking, generation) with token counts and latency
+    "langfuse",
+    # Structured JSON logging — outputs machine-parseable log lines that any
+    # log aggregator (CloudWatch, Splunk) can ingest without extra parsing
+    "structlog",
+    # HTTP client for Ollama REST API (embedding model calls)
+    "httpx",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff",
+    "mypy",
+    "pytest",
+    "pytest-cov",
+    "types-PyYAML",
+]
+
+[project.scripts]
+# Installs the `papertrail` CLI command after `pip install -e .`
+# Points at cli.py:app which is created in Task 08
+papertrail = "papertrail.cli:app"
+
+# ---------------------------------------------------------------------------
+# Tool configuration
+# ---------------------------------------------------------------------------
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+# E = pycodestyle errors, F = pyflakes, I = isort, UP = pyupgrade
+select = ["E", "F", "I", "UP"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+# External libraries that lack type stubs are allowed to pass without stubs
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Run coverage on every test invocation; fail if below 70%
+addopts = "--cov=papertrail --cov-fail-under=70"
